@@ -848,37 +848,101 @@ drawStage('live'); drawStage('stream'); drawStage('batch');
 
 
 class AudioStudioController:
-    """Coordinates live continuous voice streaming AND A/B benchmark races for the UI."""
+    """Coordinates live continuous voice streaming AND A/B benchmark races for the UI.
 
-    def __init__(self, model, processor, model_id: str, wav_path: Path, out_path: Path):
-        self.model = model
-        self.processor = processor
+    All MLX GPU work (model load, session prefill, checkpoint/rewind, live loop,
+    text turns, and A/B races) executes strictly on ONE dedicated `_gpu_thread`
+    so MLX Metal streams are never crossed between OS threads.
+    """
+
+    def __init__(self, model_id: str, wav_path: Path, out_path: Path):
         self.model_id = model_id
         self.wav_path = wav_path
         self.out_path = out_path
 
-        self.gpu_lock = threading.Lock()
+        self.model = None
+        self.processor = None
+        self.session: AudioSession | None = None
+        self.encoder: StreamingAudioEncoder | None = None
+
         self.clients: list[queue.Queue[str]] = []
         self.client_lock = threading.Lock()
         self.history: list[str] = []
 
-        self.session = AudioSession(
-            model, processor, system_prompt=VISUAL_SYSTEM_PROMPT, enable_thinking=False
-        )
-        self.encoder = StreamingAudioEncoder(model, processor)
-
-        # Warmup shaders silently
-        _ = encode_audio_batch(model, processor, np.zeros(int(SAMPLE_RATE * 0.5), dtype=np.float32))
-        self.session.reset_to_system()
-
-        # Live mic state
+        # Single-GPU-thread command queue & cooperative stop signal
+        self._cmd_q: queue.Queue[tuple[str, dict[str, Any]]] = queue.Queue()
         self._live_stop = threading.Event()
-        self._live_thread: threading.Thread | None = None
+        self._ready = threading.Event()
+        self._load_error: Exception | None = None
+        self._shutdown = threading.Event()
 
-        # Browser-driven A/B recorder state
+        # Browser-driven A/B recorder state (pure CPU sounddevice, no MLX!)
         self._ab_rec_stop = threading.Event()
         self._ab_rec_frames: list[np.ndarray] = []
         self._ab_rec_stream = None
+
+        self._gpu_thread = threading.Thread(target=self._gpu_main, name="mlx-gpu", daemon=True)
+        self._gpu_thread.start()
+
+    def wait_until_ready(self) -> None:
+        self._ready.wait()
+        if self._load_error is not None:
+            raise self._load_error
+
+    def _gpu_main(self) -> None:
+        """Owns ALL MLX arrays, caches, and Metal streams on one single thread."""
+        try:
+            self.model, self.processor, _ = load_gemma4_audio(self.model_id)
+            self.session = AudioSession(
+                self.model,
+                self.processor,
+                system_prompt=VISUAL_SYSTEM_PROMPT,
+                enable_thinking=False,
+            )
+            self.encoder = StreamingAudioEncoder(self.model, self.processor)
+            _ = encode_audio_batch(
+                self.model, self.processor, np.zeros(int(SAMPLE_RATE * 0.5), dtype=np.float32)
+            )
+            self.session.reset_to_system()
+        except Exception as exc:
+            self._load_error = exc
+            self._ready.set()
+            return
+        self._ready.set()
+
+        while not self._shutdown.is_set():
+            try:
+                cmd, payload = self._cmd_q.get(timeout=0.1)
+            except queue.Empty:
+                continue
+
+            try:
+                if cmd == "live":
+                    self._run_live_loop()
+                elif cmd == "reset":
+                    assert self.session is not None and self.encoder is not None
+                    self.session.reset_to_system()
+                    self.encoder.reset()
+                elif cmd == "text":
+                    self._run_text_turn(str(payload.get("text", "")))
+                elif cmd == "ab":
+                    done_ev = payload.get("done_event")
+                    result_box = payload.get("result_box")
+                    res = self._run_ab_race_on_gpu(
+                        payload["wav"],
+                        play_audio=bool(payload.get("play_audio", False)),
+                        realtime_pacing=bool(payload.get("realtime_pacing", True)),
+                        pause_between_s=float(payload.get("pause_between_s", 1.4)),
+                    )
+                    if result_box is not None:
+                        result_box["result"] = res
+                    if done_ev is not None:
+                        done_ev.set()
+            except Exception as exc:
+                print(f"[mlx-gpu error] {exc}", file=sys.stderr, flush=True)
+                self.broadcast({"type": "init", "model": self.model_id, "status": f"Fehler: {exc}"})
+                if cmd == "ab" and payload.get("done_event") is not None:
+                    payload["done_event"].set()
 
     def broadcast(self, event: dict[str, Any]) -> None:
         msg = f"data: {json.dumps(event, ensure_ascii=False)}\n\n"
@@ -896,164 +960,162 @@ class AudioStudioController:
                 self.clients.remove(q)
 
     def start_live(self) -> None:
-        if self._live_thread is not None and self._live_thread.is_alive():
-            return
         self._live_stop.clear()
-
-        def _worker():
-            import sounddevice as sd
-
-            pcm_q: queue.Queue[np.ndarray] = queue.Queue(maxsize=128)
-            tracker = AudioStreamTracker(
-                self.encoder,
-                self.session,
-                mode="stream",
-                config=TrackerConfig(rms_threshold=0.011, endpoint_silence_ms=520),
-            )
-
-            def _cb(indata, frames, time_info, status):
-                del frames, time_info, status
-                try:
-                    pcm_q.put_nowait(indata[:, 0].copy())
-                except queue.Full:
-                    pass
-
-            self.broadcast({"type": "live_state", "active": True})
-            tokens_in_turn = 0
-            try:
-                with sd.InputStream(
-                    samplerate=SAMPLE_RATE, channels=1, dtype="float32", blocksize=1280, callback=_cb
-                ):
-                    while not self._live_stop.is_set():
-                        try:
-                            frame = pcm_q.get(timeout=0.15)
-                        except queue.Empty:
-                            continue
-
-                        rms = float(np.sqrt(np.mean(frame * frame) + 1e-12))
-                        self.broadcast({"type": "audio_frame", "mode": "live", "rms": round(rms, 4)})
-
-                        with self.gpu_lock:
-                            ev = tracker.feed(frame)
-                            if ev.kind == "speech_start":
-                                tokens_in_turn = ev.new_tokens
-                                if ev.new_tokens > 0:
-                                    self.broadcast(
-                                        {
-                                            "type": "kv_progress",
-                                            "mode": "live",
-                                            "tokens": tokens_in_turn,
-                                            "prefill_ms": round(ev.prefill_ms, 1),
-                                            "kv_len": self.session.length,
-                                        }
-                                    )
-                            elif ev.kind == "chunk_prefilled":
-                                tokens_in_turn += ev.new_tokens
-                                self.broadcast(
-                                    {
-                                        "type": "kv_progress",
-                                        "mode": "live",
-                                        "tokens": tokens_in_turn,
-                                        "prefill_ms": round(ev.prefill_ms, 1),
-                                        "kv_len": self.session.length,
-                                    }
-                                )
-                            elif ev.kind == "utterance_end":
-                                tel = ev.telemetry
-                                t_end = time.perf_counter()
-                                self.broadcast({"type": "speech_end", "mode": "live"})
-
-                                def _abort() -> bool:
-                                    if self._live_stop.is_set():
-                                        return True
-                                    while not pcm_q.empty():
-                                        try:
-                                            f = pcm_q.get_nowait()
-                                        except queue.Empty:
-                                            break
-                                        if tracker.check_barge_in(f):
-                                            return True
-                                    return False
-
-                                parts: list[str] = []
-                                ttft_ms: float | None = None
-                                for piece, _ in self.session.stream_answer(
-                                    max_tokens=72, abort_check=_abort
-                                ):
-                                    if ttft_ms is None:
-                                        ttft_ms = (tel.endpoint_flush_ms if tel else 0.0) + (
-                                            (time.perf_counter() - t_end) * 1000.0
-                                        )
-                                    parts.append(piece)
-                                    if "}" in "".join(parts):
-                                        break
-
-                                vis_ms = (tel.endpoint_flush_ms if tel else 0.0) + (
-                                    (time.perf_counter() - t_end) * 1000.0
-                                )
-                                raw = "".join(parts).strip()
-                                cmd = parse_visual_command(raw)
-                                self.broadcast(
-                                    {
-                                        "type": "visual_done",
-                                        "mode": "live",
-                                        "source": "Voice",
-                                        "ttft_ms": round(ttft_ms or vis_ms, 1),
-                                        "visual_ready_ms": round(vis_ms, 1),
-                                        "total_tokens": tel.audio_tokens if tel else 0,
-                                        "kv_len": self.session.length,
-                                        "raw": raw,
-                                        "command": cmd,
-                                    }
-                                )
-                                tokens_in_turn = 0
-            finally:
-                self.broadcast({"type": "live_state", "active": False})
-
-        self._live_thread = threading.Thread(target=_worker, daemon=True)
-        self._live_thread.start()
+        self._cmd_q.put(("live", {}))
 
     def stop_live(self) -> None:
         self._live_stop.set()
-        if self._live_thread is not None and self._live_thread.is_alive():
-            self._live_thread.join(timeout=2.0)
-        self._live_thread = None
 
     def reset_live(self) -> None:
-        with self.gpu_lock:
-            self.session.reset_to_system()
-            self.encoder.reset()
+        self._live_stop.set()
+        self._cmd_q.put(("reset", {}))
 
     def send_text(self, text: str) -> None:
-        def _run():
-            with self.gpu_lock:
-                t0 = time.perf_counter()
-                self.session.add_text_user_turn(text)
-                parts: list[str] = []
-                ttft_ms: float | None = None
-                for piece, _ in self.session.stream_answer(max_tokens=72):
-                    if ttft_ms is None:
-                        ttft_ms = (time.perf_counter() - t0) * 1000.0
-                    parts.append(piece)
-                    if "}" in "".join(parts):
-                        break
-                vis_ms = (time.perf_counter() - t0) * 1000.0
-                raw = "".join(parts).strip()
-                self.broadcast(
-                    {
-                        "type": "visual_done",
-                        "mode": "live",
-                        "source": "Text",
-                        "ttft_ms": round(ttft_ms or vis_ms, 1),
-                        "visual_ready_ms": round(vis_ms, 1),
-                        "total_tokens": 0,
-                        "kv_len": self.session.length,
-                        "raw": raw,
-                        "command": parse_visual_command(raw),
-                    }
-                )
+        was_live = not self._live_stop.is_set()
+        self._live_stop.set()
+        self._cmd_q.put(("text", {"text": text}))
+        if was_live:
+            self._cmd_q.put(("live", {}))
 
-        threading.Thread(target=_run, daemon=True).start()
+    def _run_live_loop(self) -> None:
+        import sounddevice as sd
+
+        assert self.session is not None and self.encoder is not None
+        self._live_stop.clear()
+
+        pcm_q: queue.Queue[np.ndarray] = queue.Queue(maxsize=128)
+        tracker = AudioStreamTracker(
+            self.encoder,
+            self.session,
+            mode="stream",
+            config=TrackerConfig(rms_threshold=0.011, endpoint_silence_ms=520),
+        )
+
+        def _cb(indata, frames, time_info, status):
+            del frames, time_info, status
+            try:
+                pcm_q.put_nowait(indata[:, 0].copy())
+            except queue.Full:
+                pass
+
+        self.broadcast({"type": "live_state", "active": True})
+        tokens_in_turn = 0
+        try:
+            with sd.InputStream(
+                samplerate=SAMPLE_RATE, channels=1, dtype="float32", blocksize=1280, callback=_cb
+            ):
+                while not self._live_stop.is_set() and not self._shutdown.is_set():
+                    try:
+                        frame = pcm_q.get(timeout=0.12)
+                    except queue.Empty:
+                        continue
+
+                    rms = float(np.sqrt(np.mean(frame * frame) + 1e-12))
+                    self.broadcast({"type": "audio_frame", "mode": "live", "rms": round(rms, 4)})
+
+                    ev = tracker.feed(frame)
+                    if ev.kind == "speech_start":
+                        tokens_in_turn = ev.new_tokens
+                        if ev.new_tokens > 0:
+                            self.broadcast(
+                                {
+                                    "type": "kv_progress",
+                                    "mode": "live",
+                                    "tokens": tokens_in_turn,
+                                    "prefill_ms": round(ev.prefill_ms, 1),
+                                    "kv_len": self.session.length,
+                                }
+                            )
+                    elif ev.kind == "chunk_prefilled":
+                        tokens_in_turn += ev.new_tokens
+                        self.broadcast(
+                            {
+                                "type": "kv_progress",
+                                "mode": "live",
+                                "tokens": tokens_in_turn,
+                                "prefill_ms": round(ev.prefill_ms, 1),
+                                "kv_len": self.session.length,
+                            }
+                        )
+                    elif ev.kind == "utterance_end":
+                        tel = ev.telemetry
+                        t_end = time.perf_counter()
+                        self.broadcast({"type": "speech_end", "mode": "live"})
+
+                        def _abort() -> bool:
+                            if self._live_stop.is_set() or self._shutdown.is_set():
+                                return True
+                            while not pcm_q.empty():
+                                try:
+                                    f = pcm_q.get_nowait()
+                                except queue.Empty:
+                                    break
+                                if tracker.check_barge_in(f):
+                                    return True
+                            return False
+
+                        parts: list[str] = []
+                        ttft_ms: float | None = None
+                        for piece, _ in self.session.stream_answer(
+                            max_tokens=72, abort_check=_abort
+                        ):
+                            if ttft_ms is None:
+                                ttft_ms = (tel.endpoint_flush_ms if tel else 0.0) + (
+                                    (time.perf_counter() - t_end) * 1000.0
+                                )
+                            parts.append(piece)
+                            if "}" in "".join(parts):
+                                break
+
+                        vis_ms = (tel.endpoint_flush_ms if tel else 0.0) + (
+                            (time.perf_counter() - t_end) * 1000.0
+                        )
+                        raw = "".join(parts).strip()
+                        cmd = parse_visual_command(raw)
+                        self.broadcast(
+                            {
+                                "type": "visual_done",
+                                "mode": "live",
+                                "source": "Voice",
+                                "ttft_ms": round(ttft_ms or vis_ms, 1),
+                                "visual_ready_ms": round(vis_ms, 1),
+                                "total_tokens": tel.audio_tokens if tel else 0,
+                                "kv_len": self.session.length,
+                                "raw": raw,
+                                "command": cmd,
+                            }
+                        )
+                        tokens_in_turn = 0
+        finally:
+            self.broadcast({"type": "live_state", "active": False})
+
+    def _run_text_turn(self, text: str) -> None:
+        assert self.session is not None
+        t0 = time.perf_counter()
+        self.session.add_text_user_turn(text)
+        parts: list[str] = []
+        ttft_ms: float | None = None
+        for piece, _ in self.session.stream_answer(max_tokens=72):
+            if ttft_ms is None:
+                ttft_ms = (time.perf_counter() - t0) * 1000.0
+            parts.append(piece)
+            if "}" in "".join(parts):
+                break
+        vis_ms = (time.perf_counter() - t0) * 1000.0
+        raw = "".join(parts).strip()
+        self.broadcast(
+            {
+                "type": "visual_done",
+                "mode": "live",
+                "source": "Text",
+                "ttft_ms": round(ttft_ms or vis_ms, 1),
+                "visual_ready_ms": round(vis_ms, 1),
+                "total_tokens": 0,
+                "kv_len": self.session.length,
+                "raw": raw,
+                "command": parse_visual_command(raw),
+            }
+        )
 
     def ab_record_start(self) -> None:
         import sounddevice as sd
@@ -1084,20 +1146,44 @@ class AudioStudioController:
             return
         wav = trim_silence(np.concatenate(self._ab_rec_frames, axis=0).astype(np.float32))
         save_wav_16k_mono(self.wav_path, wav)
-        threading.Thread(
-            target=self.run_ab_race, kwargs={"wav": wav, "play_audio": play}, daemon=True
-        ).start()
+        self._cmd_q.put(("ab", {"wav": wav, "play_audio": play, "realtime_pacing": True}))
 
     def ab_replay(self, *, play: bool = True) -> None:
         self.stop_live()
         if not self.wav_path.exists():
             return
         wav = read_wav_16k_mono(str(self.wav_path))
-        threading.Thread(
-            target=self.run_ab_race, kwargs={"wav": wav, "play_audio": play}, daemon=True
-        ).start()
+        self._cmd_q.put(("ab", {"wav": wav, "play_audio": play, "realtime_pacing": True}))
 
     def run_ab_race(
+        self,
+        wav: np.ndarray,
+        *,
+        play_audio: bool = False,
+        realtime_pacing: bool = True,
+        pause_between_s: float = 1.4,
+    ) -> dict[str, Any]:
+        """Synchronously submits an A/B race to the single MLX GPU thread and waits."""
+        self.stop_live()
+        done_ev = threading.Event()
+        box: dict[str, Any] = {}
+        self._cmd_q.put(
+            (
+                "ab",
+                {
+                    "wav": wav,
+                    "play_audio": play_audio,
+                    "realtime_pacing": realtime_pacing,
+                    "pause_between_s": pause_between_s,
+                    "done_event": done_ev,
+                    "result_box": box,
+                },
+            )
+        )
+        done_ev.wait()
+        return box.get("result", {})
+
+    def _run_ab_race_on_gpu(
         self,
         wav: np.ndarray,
         *,
@@ -1106,6 +1192,8 @@ class AudioStudioController:
         max_tokens: int = 64,
         pause_between_s: float = 1.4,
     ) -> dict[str, Any]:
+        assert self.model is not None and self.processor is not None
+        assert self.session is not None and self.encoder is not None
         sd = None
         if play_audio:
             import sounddevice as sd
@@ -1114,139 +1202,138 @@ class AudioStudioController:
         expected_tokens = max(1, int(np.ceil(dur_s * 25.0)))
         step = int(SAMPLE_RATE * 0.08)
 
-        with self.gpu_lock:
-            # ── RUN A: INCREMENTAL AUDIO-TOKEN STREAM ──
-            self.broadcast({"type": "run_start", "mode": "stream", "expected_tokens": expected_tokens, "clear_stage": True})
-            self.session.reset_to_system()
-            self.encoder.reset()
-            self.session.begin_audio_turn()
+        # ── RUN A: INCREMENTAL AUDIO-TOKEN STREAM ──
+        self.broadcast({"type": "run_start", "mode": "stream", "expected_tokens": expected_tokens, "clear_stage": True})
+        self.session.reset_to_system()
+        self.encoder.reset()
+        self.session.begin_audio_turn()
 
-            if sd is not None:
-                sd.play(wav, SAMPLE_RATE, blocking=False)
+        if sd is not None:
+            sd.play(wav, SAMPLE_RATE, blocking=False)
 
-            t_play_s = time.perf_counter()
-            bg_enc_ms = 0.0
-            bg_pf_ms = 0.0
-            streamed_during_speech = 0
+        t_play_s = time.perf_counter()
+        bg_enc_ms = 0.0
+        bg_pf_ms = 0.0
+        streamed_during_speech = 0
 
-            for idx in range(0, wav.size, step):
-                frame = wav[idx : idx + step]
-                if realtime_pacing:
-                    wait_s = t_play_s + (idx + frame.size) / SAMPLE_RATE - time.perf_counter()
-                    if wait_s > 0:
-                        time.sleep(wait_s)
-                rms = float(np.sqrt(np.mean(frame * frame) + 1e-12))
-                self.broadcast({"type": "audio_frame", "mode": "stream", "rms": round(rms, 4)})
-                t_e = time.perf_counter()
-                emb = self.encoder.push_pcm(frame)
-                bg_enc_ms += (time.perf_counter() - t_e) * 1000.0
-                if emb is not None:
-                    pf_ms = self.session.audio_chunk(emb, flush_now=True)
-                    bg_pf_ms += pf_ms
-                    streamed_during_speech += int(emb.shape[0])
-                    self.broadcast(
-                        {"type": "kv_progress", "mode": "stream", "tokens": streamed_during_speech, "prefill_ms": round(pf_ms, 1)}
-                    )
+        for idx in range(0, wav.size, step):
+            frame = wav[idx : idx + step]
+            if realtime_pacing:
+                wait_s = t_play_s + (idx + frame.size) / SAMPLE_RATE - time.perf_counter()
+                if wait_s > 0:
+                    time.sleep(wait_s)
+            rms = float(np.sqrt(np.mean(frame * frame) + 1e-12))
+            self.broadcast({"type": "audio_frame", "mode": "stream", "rms": round(rms, 4)})
+            t_e = time.perf_counter()
+            emb = self.encoder.push_pcm(frame)
+            bg_enc_ms += (time.perf_counter() - t_e) * 1000.0
+            if emb is not None:
+                pf_ms = self.session.audio_chunk(emb, flush_now=True)
+                bg_pf_ms += pf_ms
+                streamed_during_speech += int(emb.shape[0])
+                self.broadcast(
+                    {"type": "kv_progress", "mode": "stream", "tokens": streamed_during_speech, "prefill_ms": round(pf_ms, 1)}
+                )
 
-            t_end_s = time.perf_counter()
-            self.broadcast({"type": "speech_end", "mode": "stream"})
-            tail = self.encoder.flush()
-            if tail is not None:
-                self.session.audio_chunk(tail, flush_now=False)
-            self.session.end_audio_turn()
-            stream_tail_flush_ms = (time.perf_counter() - t_end_s) * 1000.0
+        t_end_s = time.perf_counter()
+        self.broadcast({"type": "speech_end", "mode": "stream"})
+        tail = self.encoder.flush()
+        if tail is not None:
+            self.session.audio_chunk(tail, flush_now=False)
+        self.session.end_audio_turn()
+        stream_tail_flush_ms = (time.perf_counter() - t_end_s) * 1000.0
 
-            stream_parts: list[str] = []
-            stream_ttft_ms: float | None = None
-            for piece, _ in self.session.stream_answer(max_tokens=max_tokens):
-                if stream_ttft_ms is None:
-                    stream_ttft_ms = (time.perf_counter() - t_end_s) * 1000.0
-                stream_parts.append(piece)
-                self.broadcast({"type": "token", "mode": "stream", "text": piece, "ttft_ms": stream_ttft_ms})
-                if "}" in "".join(stream_parts):
-                    break
+        stream_parts: list[str] = []
+        stream_ttft_ms: float | None = None
+        for piece, _ in self.session.stream_answer(max_tokens=max_tokens):
+            if stream_ttft_ms is None:
+                stream_ttft_ms = (time.perf_counter() - t_end_s) * 1000.0
+            stream_parts.append(piece)
+            self.broadcast({"type": "token", "mode": "stream", "text": piece, "ttft_ms": stream_ttft_ms})
+            if "}" in "".join(stream_parts):
+                break
 
-            stream_visual_ms = (time.perf_counter() - t_end_s) * 1000.0
-            stream_ttft_ms = stream_ttft_ms or stream_visual_ms
-            stream_raw = "".join(stream_parts).strip()
-            stream_cmd = parse_visual_command(stream_raw)
+        stream_visual_ms = (time.perf_counter() - t_end_s) * 1000.0
+        stream_ttft_ms = stream_ttft_ms or stream_visual_ms
+        stream_raw = "".join(stream_parts).strip()
+        stream_cmd = parse_visual_command(stream_raw)
 
-            self.broadcast(
-                {
-                    "type": "visual_done",
-                    "mode": "stream",
-                    "ttft_ms": round(stream_ttft_ms, 1),
-                    "visual_ready_ms": round(stream_visual_ms, 1),
-                    "streamed_tokens": streamed_during_speech,
-                    "total_tokens": self.encoder.emitted_tokens,
-                    "encode_ms": round(bg_enc_ms, 1),
-                    "prefill_ms": round(bg_pf_ms, 1),
-                    "command": stream_cmd,
-                }
-            )
+        self.broadcast(
+            {
+                "type": "visual_done",
+                "mode": "stream",
+                "ttft_ms": round(stream_ttft_ms, 1),
+                "visual_ready_ms": round(stream_visual_ms, 1),
+                "streamed_tokens": streamed_during_speech,
+                "total_tokens": self.encoder.emitted_tokens,
+                "encode_ms": round(bg_enc_ms, 1),
+                "prefill_ms": round(bg_pf_ms, 1),
+                "command": stream_cmd,
+            }
+        )
 
-            if sd is not None:
-                sd.stop()
-            time.sleep(pause_between_s)
+        if sd is not None:
+            sd.stop()
+        time.sleep(pause_between_s)
 
-            # ── RUN B: CLASSIC BATCH ──
-            self.broadcast({"type": "run_start", "mode": "batch", "expected_tokens": expected_tokens, "clear_stage": True})
-            self.session.reset_to_system()
+        # ── RUN B: CLASSIC BATCH ──
+        self.broadcast({"type": "run_start", "mode": "batch", "expected_tokens": expected_tokens, "clear_stage": True})
+        self.session.reset_to_system()
 
-            if sd is not None:
-                sd.play(wav, SAMPLE_RATE, blocking=False)
+        if sd is not None:
+            sd.play(wav, SAMPLE_RATE, blocking=False)
 
-            t_play_b = time.perf_counter()
-            for idx in range(0, wav.size, step):
-                frame = wav[idx : idx + step]
-                if realtime_pacing:
-                    wait_s = t_play_b + (idx + frame.size) / SAMPLE_RATE - time.perf_counter()
-                    if wait_s > 0:
-                        time.sleep(wait_s)
-                rms = float(np.sqrt(np.mean(frame * frame) + 1e-12))
-                self.broadcast({"type": "audio_frame", "mode": "batch", "rms": round(rms, 4)})
+        t_play_b = time.perf_counter()
+        for idx in range(0, wav.size, step):
+            frame = wav[idx : idx + step]
+            if realtime_pacing:
+                wait_s = t_play_b + (idx + frame.size) / SAMPLE_RATE - time.perf_counter()
+                if wait_s > 0:
+                    time.sleep(wait_s)
+            rms = float(np.sqrt(np.mean(frame * frame) + 1e-12))
+            self.broadcast({"type": "audio_frame", "mode": "batch", "rms": round(rms, 4)})
 
-            t_end_b = time.perf_counter()
-            self.broadcast({"type": "speech_end", "mode": "batch"})
+        t_end_b = time.perf_counter()
+        self.broadcast({"type": "speech_end", "mode": "batch"})
 
-            embeds_b, n_tok_b = encode_audio_batch(self.model, self.processor, wav)
-            batch_enc_ms = (time.perf_counter() - t_end_b) * 1000.0
+        embeds_b, n_tok_b = encode_audio_batch(self.model, self.processor, wav)
+        batch_enc_ms = (time.perf_counter() - t_end_b) * 1000.0
 
-            t_pf_b = time.perf_counter()
-            self.session.begin_audio_turn()
-            self.session.audio_chunk(embeds_b, flush_now=False)
-            self.session.end_audio_turn()
-            batch_pf_ms = (time.perf_counter() - t_pf_b) * 1000.0
-            self.broadcast({"type": "kv_progress", "mode": "batch", "tokens": n_tok_b, "prefill_ms": round(batch_pf_ms, 1)})
+        t_pf_b = time.perf_counter()
+        self.session.begin_audio_turn()
+        self.session.audio_chunk(embeds_b, flush_now=False)
+        self.session.end_audio_turn()
+        batch_pf_ms = (time.perf_counter() - t_pf_b) * 1000.0
+        self.broadcast({"type": "kv_progress", "mode": "batch", "tokens": n_tok_b, "prefill_ms": round(batch_pf_ms, 1)})
 
-            batch_parts: list[str] = []
-            batch_ttft_ms: float | None = None
-            for piece, _ in self.session.stream_answer(max_tokens=max_tokens):
-                if batch_ttft_ms is None:
-                    batch_ttft_ms = (time.perf_counter() - t_end_b) * 1000.0
-                batch_parts.append(piece)
-                self.broadcast({"type": "token", "mode": "batch", "text": piece, "ttft_ms": batch_ttft_ms})
-                if "}" in "".join(batch_parts):
-                    break
+        batch_parts: list[str] = []
+        batch_ttft_ms: float | None = None
+        for piece, _ in self.session.stream_answer(max_tokens=max_tokens):
+            if batch_ttft_ms is None:
+                batch_ttft_ms = (time.perf_counter() - t_end_b) * 1000.0
+            batch_parts.append(piece)
+            self.broadcast({"type": "token", "mode": "batch", "text": piece, "ttft_ms": batch_ttft_ms})
+            if "}" in "".join(batch_parts):
+                break
 
-            batch_visual_ms = (time.perf_counter() - t_end_b) * 1000.0
-            batch_ttft_ms = batch_ttft_ms or batch_visual_ms
-            batch_raw = "".join(batch_parts).strip()
-            batch_cmd = parse_visual_command(batch_raw)
+        batch_visual_ms = (time.perf_counter() - t_end_b) * 1000.0
+        batch_ttft_ms = batch_ttft_ms or batch_visual_ms
+        batch_raw = "".join(batch_parts).strip()
+        batch_cmd = parse_visual_command(batch_raw)
 
-            self.broadcast(
-                {
-                    "type": "visual_done",
-                    "mode": "batch",
-                    "ttft_ms": round(batch_ttft_ms, 1),
-                    "visual_ready_ms": round(batch_visual_ms, 1),
-                    "streamed_tokens": 0,
-                    "total_tokens": n_tok_b,
-                    "encode_ms": round(batch_enc_ms, 1),
-                    "prefill_ms": round(batch_pf_ms, 1),
-                    "command": batch_cmd,
-                }
-            )
+        self.broadcast(
+            {
+                "type": "visual_done",
+                "mode": "batch",
+                "ttft_ms": round(batch_ttft_ms, 1),
+                "visual_ready_ms": round(batch_visual_ms, 1),
+                "streamed_tokens": 0,
+                "total_tokens": n_tok_b,
+                "encode_ms": round(batch_enc_ms, 1),
+                "prefill_ms": round(batch_pf_ms, 1),
+                "command": batch_cmd,
+            }
+        )
 
         ttft_speedup = batch_ttft_ms / max(stream_ttft_ms, 1e-3)
         vis_speedup = batch_visual_ms / max(stream_visual_ms, 1e-3)
@@ -1405,10 +1492,9 @@ def main() -> None:
     args = parser.parse_args()
 
     print(f"Lade {args.model} …")
-    model, processor, _ = load_gemma4_audio(args.model)
-
     wav_path = Path(args.file) if args.file else (ROOT / "logs/demo_voice.wav")
-    ctrl = AudioStudioController(model, processor, args.model, wav_path, Path(args.out))
+    ctrl = AudioStudioController(args.model, wav_path, Path(args.out))
+    ctrl.wait_until_ready()
     url = start_server(ctrl, port=args.port)
     print(f"Studio läuft unter: {url}")
 
