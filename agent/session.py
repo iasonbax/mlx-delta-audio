@@ -89,9 +89,12 @@ class AudioSession:
             if isinstance(tid, int) and tid >= 0 and tid != self.tokenizer.unk_token_id:
                 self.stops.add(tid)
 
+        # Resolve actual floating-point embedding dtype (QuantizedEmbedding.weight is uint32!)
+        self.embed_dtype = self.lm.model.embed_tokens(mx.array([0], dtype=mx.int32)).dtype
+
         # Detect exact Gemma 4 turn syntax from tokenizer
         self._use_gemma4_turns = self._has_token("<|turn>") and self._has_token("<turn|>")
-        self._has_thought_tokens = self._has_token("<|thought>") and self._has_token("<thought|>")
+        self._has_think_token = self._has_token("<|think|>")
 
         # Prefill BOS + system prompt once and snapshot `sys_mark`
         self._prefill_system(system_prompt)
@@ -107,11 +110,12 @@ class AudioSession:
     def _prefill_system(self, system_prompt: str) -> None:
         if self.bos_id is not None:
             self.tokens([int(self.bos_id)])
-        if system_prompt:
+        think_prefix = "<|think|>\n" if (self.enable_thinking and self._has_think_token) else ""
+        if system_prompt or think_prefix:
             if self._use_gemma4_turns:
-                self.text(f"<|turn>system\n{system_prompt}<turn|>\n")
+                self.text(f"<|turn>system\n{think_prefix}{system_prompt}<turn|>\n")
             else:
-                self.text(f"<start_of_turn>system\n{system_prompt}<end_of_turn>\n")
+                self.text(f"<start_of_turn>system\n{think_prefix}{system_prompt}<end_of_turn>\n")
         self.flush()
 
     def text(self, text: str) -> None:
@@ -179,8 +183,6 @@ class AudioSession:
         if self.turn_open:
             if self._use_gemma4_turns:
                 header = "<turn|>\n<|turn>model\n"
-                if self._has_thought_tokens and not self.enable_thinking:
-                    header += "<|thought>\n<thought|>"
             else:
                 header = "<end_of_turn>\n<start_of_turn>model\n"
             self.text(header)
@@ -193,8 +195,6 @@ class AudioSession:
         """Sends a pure text user turn inside the same persistent audio session."""
         if self._use_gemma4_turns:
             header = f"<|turn>user\n{user_text}<turn|>\n<|turn>model\n"
-            if self._has_thought_tokens and not self.enable_thinking:
-                header += "<|thought>\n<thought|>"
         else:
             header = f"<start_of_turn>user\n{user_text}<end_of_turn>\n<start_of_turn>model\n"
         self.text(header)
@@ -206,7 +206,7 @@ class AudioSession:
             return 0.0
         t0 = time.perf_counter()
 
-        dtype = self.lm.model.embed_tokens.weight.dtype
+        dtype = self.embed_dtype
         embeds = mx.concatenate(
             [e.astype(dtype) for e in self.queued_embeds], axis=0
         )[None]
