@@ -1,0 +1,10 @@
+.DS_Store
+__pycache__/
+*.pyc
+env/
+*.app/
+logs/
+/tmp/
+*.wav
+*.pcm
+*.jsonl
