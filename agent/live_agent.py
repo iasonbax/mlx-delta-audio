@@ -264,7 +264,7 @@ def main() -> None:
     parser.add_argument("--file", default=None, help="Optional WAV file for deterministic replay")
     parser.add_argument("--system", default=DEFAULT_SYSTEM, help="System prompt")
     parser.add_argument("--think", action="store_true", help="Enable Gemma 4 <|thought> reasoning")
-    parser.add_argument("--max-tokens", type=int, default=192)
+    parser.add_argument("--max-tokens", type=int, default=20000)
     parser.add_argument("--rms-threshold", type=float, default=0.012)
     parser.add_argument("--endpoint-ms", type=int, default=550)
     parser.add_argument("--no-barge-in", action="store_true")

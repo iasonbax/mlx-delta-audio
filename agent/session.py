@@ -96,7 +96,18 @@ class AudioSession:
         self._use_gemma4_turns = self._has_token("<|turn>") and self._has_token("<turn|>")
         self._has_think_token = self._has_token("<|think|>")
 
-        # Prefill BOS + system prompt once and snapshot `sys_mark`
+        # Prefill BOS (`bos_mark`), lightweight transcription prefix (`_transcribe_mark`),
+        # and task system prompt (`sys_mark`) once so all rewinds cost 0 ms.
+        if self.bos_id is not None:
+            self.tokens([int(self.bos_id)])
+            self.flush()
+        self.bos_mark = self.checkpoint()
+        self._prefill_system(
+            "Transcribe the spoken audio verbatim in the same language. "
+            "Output ONLY the spoken words. If there is no speech, output nothing."
+        )
+        self._transcribe_mark = self.checkpoint()
+        self.rewind(self.bos_mark)
         self._prefill_system(system_prompt)
         self.sys_mark = self.checkpoint()
 
@@ -108,8 +119,6 @@ class AudioSession:
         return list(self.tokenizer.encode(text, add_special_tokens=False))
 
     def _prefill_system(self, system_prompt: str) -> None:
-        if self.bos_id is not None:
-            self.tokens([int(self.bos_id)])
         think_prefix = "<|think|>\n" if (self.enable_thinking and self._has_think_token) else ""
         if system_prompt or think_prefix:
             if self._use_gemma4_turns:
@@ -339,53 +348,62 @@ class AudioSession:
 
         tok = self._sample_next(self.logits, temperature=temperature)
         stats.ttft_ms = (time.perf_counter() - t_start) * 1000.0
+        pending_tok: int | None = None
 
-        while len(generated) < max_tokens:
-            if abort_check is not None and abort_check():
-                stats.aborted = True
-                break
-            if tok in self.stops:
-                break
+        try:
+            while len(generated) < max_tokens:
+                if abort_check is not None and abort_check():
+                    stats.aborted = True
+                    break
+                if tok in self.stops:
+                    break
 
-            generated.append(tok)
-            stats.tokens = len(generated)
+                generated.append(tok)
+                stats.tokens = len(generated)
+                pending_tok = tok
 
-            full_text = self.tokenizer.decode(generated, skip_special_tokens=False)
-            delta = full_text[len(prev_text) :]
-            prev_text = full_text
-            if delta:
-                stats.decode_ms = (time.perf_counter() - t_start) * 1000.0
-                yield delta, stats
+                full_text = self.tokenizer.decode(generated, skip_special_tokens=False)
+                delta = full_text[len(prev_text) :]
+                prev_text = full_text
+                if delta:
+                    stats.decode_ms = (time.perf_counter() - t_start) * 1000.0
+                    yield delta, stats
 
-            # Step LM forward by 1 token (with exact PLE + embed_scale)
-            tok_arr = mx.array([[tok]], dtype=mx.int32)
-            embeds = self.lm.model.embed_tokens(tok_arr) * self.lm.model.embed_scale
-            pli = (
-                self.lm.model.get_per_layer_inputs(tok_arr)
-                if self.lm.model.hidden_size_per_layer_input
-                else None
-            )
-            mm_types = mx.zeros((1, 1), dtype=mx.int32)
+                # Step LM forward by 1 token (with exact PLE + embed_scale)
+                tok_arr = mx.array([[tok]], dtype=mx.int32)
+                embeds = self.lm.model.embed_tokens(tok_arr) * self.lm.model.embed_scale
+                pli = (
+                    self.lm.model.get_per_layer_inputs(tok_arr)
+                    if self.lm.model.hidden_size_per_layer_input
+                    else None
+                )
+                mm_types = mx.zeros((1, 1), dtype=mx.int32)
 
-            out = self.lm(
-                inputs=None,
-                inputs_embeds=embeds,
-                cache=self.cache,
-                per_layer_inputs=pli,
-                mm_token_type_ids=mm_types,
-                logits_to_keep=1,
-            )
-            self.logits = out.logits[0, -1]
-            mx.eval(self.logits)
-            self.length += 1
-            tok = self._sample_next(self.logits, temperature=temperature)
-
-        if close_turn:
-            if self._use_gemma4_turns:
-                self.text("<turn|>\n")
-            else:
-                self.text("<end_of_turn>\n")
-            self.flush()
+                out = self.lm(
+                    inputs=None,
+                    inputs_embeds=embeds,
+                    cache=self.cache,
+                    per_layer_inputs=pli,
+                    mm_token_type_ids=mm_types,
+                    logits_to_keep=1,
+                )
+                self.logits = out.logits[0, -1]
+                mx.eval(self.logits)
+                self.length += 1
+                pending_tok = None
+                tok = self._sample_next(self.logits, temperature=temperature)
+        finally:
+            # Critical: if caller `break`s out of the generator early (e.g. on closing `}`),
+            # commit the yielded final token AND close `<turn|>\n` so the persistent KV cache
+            # stays 100% valid across multi-turn voice conversations!
+            if close_turn:
+                if pending_tok is not None:
+                    self.tokens([pending_tok])
+                if self._use_gemma4_turns:
+                    self.text("<turn|>\n")
+                else:
+                    self.text("<end_of_turn>\n")
+                self.flush()
 
         stats.decode_ms = (time.perf_counter() - t_start) * 1000.0
 
@@ -409,19 +427,68 @@ class AudioSession:
             last_stats = st
         return "".join(parts).strip(), last_stats
 
-    def probe_mid_sentence(self, *, max_tokens: int = 12) -> str:
+    def probe_mid_sentence(
+        self,
+        *,
+        max_tokens: int = 12,
+        prefix_text: str = "",
+        timeout_s: float | None = None,
+        stop_fn: Callable[[str], bool] | None = None,
+    ) -> str:
         """Speculatively peeks at Gemma 4's reaction *during* an open audio stream via rewind.
 
-        Snapshots the exact live cache, closes `<audio|>` temporarily, peeks up to
-        `max_tokens`, and rewinds cleanly so the audio stream continues untouched.
+        Snapshots the exact live cache, closes `<audio|>` temporarily, optionally
+        forces `prefix_text`, peeks up to `max_tokens` (stopping early on `stop_fn`
+        or `timeout_s`), and rewinds cleanly so the audio stream continues untouched.
         """
         mark = self.checkpoint()
+        t0 = time.perf_counter()
         try:
             self.end_audio_turn()
-            text, _ = self.answer(max_tokens=max_tokens, close_turn=False)
-            return text
+            parts: list[str] = []
+            if prefix_text:
+                self.text(prefix_text)
+                parts.append(prefix_text)
+
+            abort_cb = (
+                (lambda: (time.perf_counter() - t0) > timeout_s)
+                if timeout_s is not None
+                else None
+            )
+            for piece, _ in self.stream_answer(
+                max_tokens=max_tokens,
+                close_turn=False,
+                abort_check=abort_cb,
+            ):
+                parts.append(piece)
+                if stop_fn is not None and stop_fn("".join(parts)):
+                    break
+            return "".join(parts).strip()
         finally:
             self.rewind(mark)
+
+
+    def transcribe_embeds(
+        self,
+        embeds: mx.array,
+        *,
+        max_tokens: int = 80,
+        abort_check: Callable[[], bool] | None = None,
+    ) -> str:
+        """Verbatim speech transcription from already-encoded audio embeddings."""
+        if embeds is None or embeds.shape[0] == 0:
+            return ""
+        self.rewind(self._transcribe_mark)
+        try:
+            self.begin_audio_turn()
+            self.audio_chunk(embeds, flush_now=False)
+            self.end_audio_turn()
+            txt, _ = self.answer(max_tokens=max_tokens, abort_check=abort_check, close_turn=False)
+            if "<|channel>" in txt:
+                txt = txt.split("<channel|>")[-1]
+            return txt.strip()
+        finally:
+            self.reset_to_system()
 
 
 def load_gemma4_audio(model_id: str = DEFAULT_MODEL):

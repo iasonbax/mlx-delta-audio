@@ -1,0 +1,62 @@
+{
+  "model": "mlx-community/gemma-4-e4b-it-4bit",
+  "duration_s": 7.04,
+  "audio_tokens": 176,
+  "transcript": "Ändere den roten Kreis auf grün, löse die Verbindung auf und zeichne in die Mitte ein gelbes Quadrat mit Label fertig.",
+  "stream": {
+    "streamed_during_speech_tokens": 168,
+    "bg_encode_ms": 652.3,
+    "bg_prefill_ms": 534.6,
+    "tail_flush_ms": 36.1,
+    "ttft_after_speech_ms": 37.4,
+    "visual_ready_ms": 458.3,
+    "raw": "M 1 color=green\nU 1 2\nD square yellow center fertig",
+    "actions": [
+      {
+        "action": "modify",
+        "target": "1",
+        "color": "green"
+      },
+      {
+        "action": "disconnect",
+        "from": "1",
+        "to": "2"
+      },
+      {
+        "action": "draw",
+        "shape": "square",
+        "color": "yellow",
+        "position": "center",
+        "label": "fertig"
+      }
+    ]
+  },
+  "batch": {
+    "encode_ms": 75.2,
+    "prefill_ms": 341.0,
+    "ttft_after_speech_ms": 416.5,
+    "visual_ready_ms": 871.4,
+    "raw": "M 1 color=green\nU 1 2\nD square yellow center fertig",
+    "actions": [
+      {
+        "action": "modify",
+        "target": "1",
+        "color": "green"
+      },
+      {
+        "action": "disconnect",
+        "from": "1",
+        "to": "2"
+      },
+      {
+        "action": "draw",
+        "shape": "square",
+        "color": "yellow",
+        "position": "center",
+        "label": "fertig"
+      }
+    ]
+  },
+  "ttft_speedup": 11.14,
+  "visual_speedup": 1.9
+}

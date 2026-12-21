@@ -279,7 +279,7 @@ class WorkerState:
                         full_parts: list[str] = []
                         last_st = None
                         for piece, st in self.session.stream_answer(
-                            max_tokens=220, abort_check=_abort
+                            max_tokens=20000, abort_check=_abort
                         ):
                             full_parts.append(piece)
                             last_st = st
@@ -319,7 +319,7 @@ class WorkerState:
         emit({"event": "turn_start", "mode": "text", "audio_tokens": 0, "endpoint_flush_ms": round(pf_ms, 1)})
         parts: list[str] = []
         last_st = None
-        for piece, st in self.session.stream_answer(max_tokens=220):
+        for piece, st in self.session.stream_answer(max_tokens=20000):
             parts.append(piece)
             last_st = st
             emit({"event": "token", "text": piece})

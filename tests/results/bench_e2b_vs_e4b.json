@@ -1,0 +1,196 @@
+{
+  "models": {
+    "mlx-community/gemma-4-e2b-it-4bit": {
+      "clips": [
+        {
+          "clip": "turn_001_12.4s",
+          "duration_s": 12.4,
+          "audio_tokens": 310,
+          "stream_ttft_ms": 14.6,
+          "batch_ttft_ms": 188.1,
+          "stream_total_ms": 604.2,
+          "batch_total_ms": 777.5,
+          "stream_tokens": 52,
+          "batch_tokens": 52,
+          "ttft_speedup": 12.87,
+          "total_speedup": 1.29,
+          "stream_out": "D circle blue top-right\nD circle blue bottom-left\nC 1 2\nD circle red top-left\nD circle red bottom-right\nC last2 last\nD circle red top-left\nD circle red bottom-right",
+          "batch_out": "D circle blue top-right\nD circle blue bottom-left\nC 1 2\nD circle red top-left\nD circle red bottom-right\nC last2 last\nD circle red top-left\nD circle red bottom-right"
+        },
+        {
+          "clip": "turn_004_5.7s",
+          "duration_s": 5.68,
+          "audio_tokens": 142,
+          "stream_ttft_ms": 13.6,
+          "batch_ttft_ms": 102.7,
+          "stream_total_ms": 170.0,
+          "batch_total_ms": 270.4,
+          "stream_tokens": 13,
+          "batch_tokens": 14,
+          "ttft_speedup": 7.53,
+          "total_speedup": 1.59,
+          "stream_out": "D circle blue top-left\nD circle red bottom-right",
+          "batch_out": "D circle blue top-left\nD circle red bottom-right"
+        },
+        {
+          "clip": "turn_005_8.0s",
+          "duration_s": 8.0,
+          "audio_tokens": 200,
+          "stream_ttft_ms": 14.8,
+          "batch_ttft_ms": 130.5,
+          "stream_total_ms": 441.7,
+          "batch_total_ms": 485.9,
+          "stream_tokens": 37,
+          "batch_tokens": 31,
+          "ttft_speedup": 8.82,
+          "total_speedup": 1.1,
+          "stream_out": "D circle blue top-left\nD circle blue bottom-left\nC 1 2\nD circle red bottom-right\nC last2 last\nU 1 2",
+          "batch_out": "D circle blue top-left\nD circle blue bottom-left\nC 1 2\nC 2 1\nC last2 last"
+        }
+      ],
+      "scaling": [
+        {
+          "duration_s": 1.5,
+          "audio_tokens": 52,
+          "stream_ttft_ms": 13.4,
+          "batch_ttft_ms": 57.6,
+          "batch_encode_ms": 27.6,
+          "batch_prefill_ms": 29.7,
+          "ttft_speedup": 4.3
+        },
+        {
+          "duration_s": 3.0,
+          "audio_tokens": 89,
+          "stream_ttft_ms": 13.3,
+          "batch_ttft_ms": 82.0,
+          "batch_encode_ms": 35.7,
+          "batch_prefill_ms": 46.1,
+          "ttft_speedup": 6.19
+        },
+        {
+          "duration_s": 6.0,
+          "audio_tokens": 164,
+          "stream_ttft_ms": 13.5,
+          "batch_ttft_ms": 110.3,
+          "batch_encode_ms": 48.1,
+          "batch_prefill_ms": 62.0,
+          "ttft_speedup": 8.2
+        },
+        {
+          "duration_s": 10.0,
+          "audio_tokens": 264,
+          "stream_ttft_ms": 13.3,
+          "batch_ttft_ms": 161.5,
+          "batch_encode_ms": 67.5,
+          "batch_prefill_ms": 93.7,
+          "ttft_speedup": 12.13
+        },
+        {
+          "duration_s": 20.0,
+          "audio_tokens": 514,
+          "stream_ttft_ms": 13.6,
+          "batch_ttft_ms": 330.6,
+          "batch_encode_ms": 160.2,
+          "batch_prefill_ms": 170.1,
+          "ttft_speedup": 24.37
+        }
+      ]
+    },
+    "mlx-community/gemma-4-e4b-it-4bit": {
+      "clips": [
+        {
+          "clip": "turn_001_12.4s",
+          "duration_s": 12.4,
+          "audio_tokens": 310,
+          "stream_ttft_ms": 21.9,
+          "batch_ttft_ms": 520.7,
+          "stream_total_ms": 673.6,
+          "batch_total_ms": 1139.9,
+          "stream_tokens": 33,
+          "batch_tokens": 33,
+          "ttft_speedup": 23.74,
+          "total_speedup": 1.69,
+          "stream_out": "D circle blue top-right\nD circle blue bottom-left\nC 1 2\nD circle red top-left\nD circle red bottom-right",
+          "batch_out": "D circle blue top-right\nD circle blue bottom-left\nC 1 2\nD circle red top-left\nD circle red bottom-right"
+        },
+        {
+          "clip": "turn_004_5.7s",
+          "duration_s": 5.68,
+          "audio_tokens": 142,
+          "stream_ttft_ms": 23.1,
+          "batch_ttft_ms": 238.2,
+          "stream_total_ms": 281.0,
+          "batch_total_ms": 527.2,
+          "stream_tokens": 13,
+          "batch_tokens": 13,
+          "ttft_speedup": 10.31,
+          "total_speedup": 1.88,
+          "stream_out": "D circle red top-left\nD circle red bottom-right",
+          "batch_out": "D circle red top-left\nD circle red bottom-right"
+        },
+        {
+          "clip": "turn_005_8.0s",
+          "duration_s": 8.0,
+          "audio_tokens": 200,
+          "stream_ttft_ms": 23.2,
+          "batch_ttft_ms": 320.0,
+          "stream_total_ms": 381.6,
+          "batch_total_ms": 665.0,
+          "stream_tokens": 18,
+          "batch_tokens": 18,
+          "ttft_speedup": 13.8,
+          "total_speedup": 1.74,
+          "stream_out": "D circle blue bottom-left\nC 2 3\nC 1 2",
+          "batch_out": "D circle blue bottom-left\nC 2 3\nC 1 2"
+        }
+      ],
+      "scaling": [
+        {
+          "duration_s": 1.5,
+          "audio_tokens": 52,
+          "stream_ttft_ms": 22.1,
+          "batch_ttft_ms": 108.6,
+          "batch_encode_ms": 27.5,
+          "batch_prefill_ms": 80.9,
+          "ttft_speedup": 4.91
+        },
+        {
+          "duration_s": 3.0,
+          "audio_tokens": 89,
+          "stream_ttft_ms": 24.2,
+          "batch_ttft_ms": 178.1,
+          "batch_encode_ms": 34.3,
+          "batch_prefill_ms": 143.6,
+          "ttft_speedup": 7.35
+        },
+        {
+          "duration_s": 6.0,
+          "audio_tokens": 164,
+          "stream_ttft_ms": 23.2,
+          "batch_ttft_ms": 260.6,
+          "batch_encode_ms": 48.3,
+          "batch_prefill_ms": 212.1,
+          "ttft_speedup": 11.26
+        },
+        {
+          "duration_s": 10.0,
+          "audio_tokens": 264,
+          "stream_ttft_ms": 24.4,
+          "batch_ttft_ms": 400.1,
+          "batch_encode_ms": 69.1,
+          "batch_prefill_ms": 330.8,
+          "ttft_speedup": 16.42
+        },
+        {
+          "duration_s": 20.0,
+          "audio_tokens": 514,
+          "stream_ttft_ms": 22.7,
+          "batch_ttft_ms": 715.9,
+          "batch_encode_ms": 122.2,
+          "batch_prefill_ms": 593.4,
+          "ttft_speedup": 31.53
+        }
+      ]
+    }
+  }
+}

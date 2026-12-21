@@ -1,0 +1,180 @@
+<!doctype html>
+<html lang="de">
+<head>
+  <meta charset="utf-8"/>
+  <meta name="viewport" content="width=device-width,initial-scale=1"/>
+  <title>mlx-delta-audio</title>
+  <script src="https://unpkg.com/konva@9/konva.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/chart.js@4/dist/chart.umd.min.js"></script>
+  <link rel="stylesheet" href="/static/styles.css"/>
+</head>
+<body>
+<header>
+  <div class="brand">
+    <h1>mlx-delta-audio</h1>
+    <span class="meta" id="model-tag">Gemma 4 · 25 Hz Causal Audio Tokens</span>
+  </div>
+  <div class="tabs">
+    <button class="tab active" id="tab-live" onclick="switchTab('live')">Live Studio</button>
+    <button class="tab" id="tab-ab" onclick="switchTab('ab')">A/B Benchmark</button>
+    <button class="tab" id="tab-logs" onclick="switchTab('logs')">Debug Log</button>
+  </div>
+  <div class="status-pill" id="global-status">Bereit</div>
+</header>
+
+<!-- ── VIEW 1: LIVE INTERACTIVE VOICE STUDIO ── -->
+<main class="view active" id="view-live">
+  <div class="live-layout">
+    <section class="card">
+      <div class="toolbar">
+        <div class="toolbar-left">
+          <button class="btn primary" id="btn-live-toggle" onclick="toggleLive()">Mikrofon starten</button>
+          <button class="btn" onclick="clearLiveCanvas()">Canvas leeren</button>
+          <button class="btn" onclick="resetSession()">Session zurücksetzen</button>
+        </div>
+        <span class="meta-inline" id="live-kv-label">KV Cache: 0 tok</span>
+      </div>
+      <div class="stage-box">
+        <div class="stage-tag" id="pill-live">Bereit — starte das Mikrofon und sprich los</div>
+        <div class="stage-mount" id="stage-live"></div>
+        <div class="stage-cards" id="cards-live"></div>
+      </div>
+      <form class="text-form" onsubmit="sendText(event)">
+        <input id="live-text-input" type="text" placeholder="Oder Text-Befehl in dieselbe Live-Session eingeben …"/>
+        <button class="btn" type="submit">Senden</button>
+      </form>
+    </section>
+
+    <aside class="card">
+      <div class="label">Live Audio Stream</div>
+      <div class="wave-box">
+        <canvas class="wave" id="wave-live" width="300" height="48"></canvas>
+        <div class="kv-row">
+          <div class="kv-track"><div class="kv-fill stream" id="kv-live"></div></div>
+          <span class="kv-num" id="kv-meta-live">0 audio tok</span>
+        </div>
+      </div>
+      <div class="metrics two-col">
+        <div class="metric-box"><div class="label">Letzte TTFT</div><div class="metric-val" id="m-live-ttft">—</div></div>
+        <div class="metric-box"><div class="label">Visual Ready</div><div class="metric-val" id="m-live-vis">—</div></div>
+      </div>
+      <div class="label">Gehört (Transkript)</div>
+      <div class="transcript-box" id="live-transcript">—</div>
+      <div class="label">Verlauf</div>
+      <div class="turn-log" id="live-log"></div>
+    </aside>
+  </div>
+</main>
+
+<!-- ── VIEW 2: A/B BENCHMARK (STREAM VS BATCH) ── -->
+<main class="view" id="view-ab">
+  <div class="ab-controls">
+    <div class="toolbar-left">
+      <button class="btn primary" id="btn-ab-live" onclick="toggleAbLive()">Live A/B starten</button>
+      <button class="btn" id="btn-ab-flush" onclick="forceAbEnd()" style="display:none">Jetzt ausführen</button>
+      <button class="btn" onclick="clearAbCanvases()">Leeren</button>
+      <button class="btn" id="btn-ab-examples" onclick="toggleExamples()">Beispiele</button>
+    </div>
+    <span class="transcript-inline" id="ab-transcript">Bereit</span>
+    <span class="speedup" id="speedup-banner">—</span>
+  </div>
+
+  <div class="examples-panel" id="examples-panel" hidden>
+    <div class="examples-head">
+      <div class="script-tabs">
+        <button class="chip active" id="chip-0" onclick="selectExample(0)">Multi-Step</button>
+        <button class="chip" id="chip-1" onclick="selectExample(1)">Selbstkorrektur</button>
+        <button class="chip" id="chip-2" onclick="selectExample(2)">Folge-Befehl</button>
+      </div>
+      <button class="chip" onclick="toggleExamples()">Schließen</button>
+    </div>
+    <p class="script-quote" id="script-quote"></p>
+  </div>
+
+  <div class="ab-grid">
+    <section class="card" id="pane-stream">
+      <div class="pane-head">
+        <div class="pane-title">Audio-Token Stream <span class="pane-sub">Live KV-Cache</span></div>
+        <div class="sw-wrap">
+          <div class="label">TTFT nach Sprache</div>
+          <div class="stopwatch stream" id="sw-stream">0 ms</div>
+        </div>
+      </div>
+      <div class="wave-box">
+        <canvas class="wave" id="wave-stream" width="560" height="48"></canvas>
+        <div class="kv-row">
+          <span class="label">KV</span>
+          <div class="kv-track"><div class="kv-fill stream" id="kv-stream"></div></div>
+          <span class="kv-num" id="kv-meta-stream">0 audio tok</span>
+        </div>
+      </div>
+      <div class="stage-box ab-stage">
+        <div class="stage-tag" id="pill-stream">Bereit</div>
+        <div class="stage-mount" id="stage-stream"></div>
+        <div class="stage-cards" id="cards-stream"></div>
+      </div>
+      <div class="raw-out" id="out-stream">—</div>
+      <div class="metrics">
+        <div class="metric-box"><div class="label">Erste Canvas-Aktion</div><div class="metric-val" id="m-first-stream">—</div></div>
+        <div class="metric-box"><div class="label">Gesamt (Decode)</div><div class="metric-val" id="m-vis-stream">—</div></div>
+        <div class="metric-box"><div class="label">Live im KV-Cache</div><div class="metric-val" id="m-bg-stream">—</div></div>
+      </div>
+    </section>
+
+    <section class="card" id="pane-batch">
+      <div class="pane-head">
+        <div class="pane-title">Classic Batch <span class="pane-sub">Wait-for-Silence</span></div>
+        <div class="sw-wrap">
+          <div class="label">TTFT nach Sprache</div>
+          <div class="stopwatch batch" id="sw-batch">0 ms</div>
+        </div>
+      </div>
+      <div class="wave-box">
+        <canvas class="wave" id="wave-batch" width="560" height="48"></canvas>
+        <div class="kv-row">
+          <span class="label">KV</span>
+          <div class="kv-track"><div class="kv-fill batch" id="kv-batch"></div></div>
+          <span class="kv-num" id="kv-meta-batch">0 audio tok</span>
+        </div>
+      </div>
+      <div class="stage-box ab-stage">
+        <div class="stage-tag" id="pill-batch">Bereit</div>
+        <div class="stage-mount" id="stage-batch"></div>
+        <div class="stage-cards" id="cards-batch"></div>
+      </div>
+      <div class="raw-out" id="out-batch">—</div>
+      <div class="metrics">
+        <div class="metric-box"><div class="label">Erste Canvas-Aktion</div><div class="metric-val" id="m-first-batch">—</div></div>
+        <div class="metric-box"><div class="label">Gesamt (Decode)</div><div class="metric-val" id="m-vis-batch">—</div></div>
+        <div class="metric-box"><div class="label">Encode + Prefill</div><div class="metric-val" id="m-bg-batch">—</div></div>
+      </div>
+    </section>
+  </div>
+  <div class="ab-chart-wrap" id="ab-chart-wrap">
+    <canvas id="ab-chart"></canvas>
+  </div>
+</main>
+
+<!-- ── VIEW 3: DEBUG LOG & AUDIO CLIPS ── -->
+<main class="view" id="view-logs">
+  <section class="card logs-card">
+    <div class="toolbar">
+      <div class="toolbar-left">
+        <span class="pane-title">Session Debug Log</span>
+        <span class="meta-inline" id="log-session-path">—</span>
+      </div>
+      <button class="btn" onclick="refreshLogs()">Aktualisieren</button>
+    </div>
+    <div class="debug-list" id="debug-list"></div>
+  </section>
+</main>
+
+<footer>
+  <span>Lokale Apple Silicon MLX-Inferenz · Unmodifiziertes Gemma 4 · 16 kHz Mono Audio Tokens</span>
+  <span id="footer-right">Logs: logs/sessions/</span>
+</footer>
+
+<script src="/static/renderer.js"></script>
+<script src="/static/app.js"></script>
+</body>
+</html>
