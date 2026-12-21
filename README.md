@@ -6,18 +6,15 @@
 | :---: | :---: | :---: | :---: | :---: |
 | **25 Hz** *(40 ms / token)* | **480 ms** *(12 tokens)* | **22–24 ms** offline · **30–37 ms** live *(11–32× faster than batch)* | **0 tokens** *(causal Conformer)* | Python · MLX · `sounddevice` |
 
-> [!NOTE]
-> **Clean core / consumer split:** the audio streaming engine lives entirely in [`agent/`](agent/) (`StreamingAudioEncoder`, `AudioSession`, `AudioStreamTracker`) with no UI coupling. The Voice Studio and A/B benchmark in [`demo/`](demo/) only consume the `agent/` API.
-
 ---
 
 ## Demo
 
-<!-- To embed the video: edit this file on github.com and drag assets/live_demo.mp4 onto the next line. GitHub replaces it with a user-attachments link that plays inline. -->
+Three German voice commands on `gemma-4-e4b-it-4bit`, recorded live in the A/B Studio. **Audio-Token Stream** (left) prefills every 480 ms audio chunk into the KV cache while the user speaks and previews shapes mid-sentence. **Classic Batch** (right) waits for the end of speech and then encodes and prefills the whole clip. Both receive the identical audio:
 
-**[▶ Watch the 82 s demo (assets/live_demo.mp4)](assets/live_demo.mp4)**
+<video src="assets/live_demo.mp4" controls playsinline width="100%"></video>
 
-Three German voice commands on `gemma-4-e4b-it-4bit`, recorded live in the A/B Studio. **Audio-Token Stream** (left) prefills every 480 ms audio chunk into the KV cache while the user speaks and previews shapes mid-sentence. **Classic Batch** (right) waits for the end of speech and then encodes and prefills the whole clip. Both receive the identical audio.
+*(If your Markdown viewer does not play local `<video>` tags inline, open [assets/live_demo.mp4](assets/live_demo.mp4) directly.)*
 
 | Demo | Spoken command (German) | Audio tokens | TTFT stream vs. batch | All actions decoded | First canvas action (stream) |
 |---|---|---:|---:|---:|---:|
