@@ -12,7 +12,7 @@
 
 Three German voice commands on `gemma-4-e4b-it-4bit`, recorded live in the A/B Studio. **Audio-Token Stream** (left) prefills every 480 ms audio chunk into the KV cache while the user speaks and previews shapes mid-sentence. **Classic Batch** (right) waits for the end of speech and then encodes and prefills the whole clip. Both receive the identical audio:
 
-https://github.com/user-attachments/assets/f6e0149c-e35c-450c-afc4-f2c0062d793b
+https://github.com/user-attachments/assets/10ea1ef0-3d9f-45a3-b741-398d32706132
 
 *(If your Markdown viewer does not play local `<video>` tags inline, open [assets/live_demo.mp4](assets/live_demo.mp4) directly.)*
 
