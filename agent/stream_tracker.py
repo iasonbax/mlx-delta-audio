@@ -7,8 +7,9 @@ The audio counterpart to `KeyframeDeltaTracker` in `mlx-delta-cua`:
 - Streams every 480 ms active-speech chunk straight through `StreamingAudioEncoder`
   and prefills it incrementally into `AudioSession`'s open KV cache while the user
   is still speaking.
-- Skips redundant silence-tail encoding when trailing VAD silence >= 520 ms so
-  post-speech TTFT drops to ~12-20 ms.
+- Skips redundant silence-tail work (the final flush and any chunk completed by
+  the endpoint frame) once trailing VAD silence >= 520 ms.
+- Times post-speech work from the arrival of the endpoint frame.
 - Supports manual `force_endpoint()` and sustained-speech Barge-In detection.
 """
 
@@ -164,6 +165,7 @@ class AudioStreamTracker:
         enc_ms: float = 0.0,
         pf_ms: float = 0.0,
         emitted_chunk_pcm: np.ndarray | None = None,
+        t_endpoint: float | None = None,
     ) -> TrackerEvent:
         full_wav = (
             np.concatenate(self._turn_pcm, axis=0)
@@ -195,7 +197,10 @@ class AudioStreamTracker:
             tail_pf_ms += self.session.end_audio_turn()
             self._telemetry.encode_ms += tail_enc_ms
             self._telemetry.prefill_ms += tail_pf_ms
-            self._telemetry.endpoint_flush_ms = (time.perf_counter() - t_end) * 1000.0
+            # Post-speech time starts when the endpoint frame arrived, so any chunk
+            # encoded and prefilled while handling that frame is counted too.
+            t_origin = t_endpoint if t_endpoint is not None else t_end
+            self._telemetry.endpoint_flush_ms = (time.perf_counter() - t_origin) * 1000.0
 
         tel = self._telemetry
         self.reset_utterance()
@@ -219,6 +224,7 @@ class AudioStreamTracker:
 
     def feed(self, pcm: np.ndarray) -> TrackerEvent:
         """Consumes a mono 16 kHz float32 PCM frame and updates stream state."""
+        t_frame = time.perf_counter()
         wav = np.asarray(pcm, dtype=np.float32).reshape(-1)
         chunk_ms = wav.size / SAMPLE_RATE * 1000.0
         metrics, self._prev_spec = analyze_pcm_chunk(
@@ -288,7 +294,20 @@ class AudioStreamTracker:
         new_tok = 0
         emitted_chunk_pcm: np.ndarray | None = None
 
-        if self.mode == "stream":
+        reached_endpoint = (
+            self.silence_ms >= self.cfg.endpoint_silence_ms
+            or (self._telemetry.utterance_ms / 1000.0) >= self.cfg.max_utterance_s
+        )
+        # A chunk completed by the endpoint frame lies entirely inside the trailing
+        # silence once that silence covers a native chunk plus halo, so encoding and
+        # prefilling it would only delay the answer.
+        skip_silent_endpoint_chunk = (
+            reached_endpoint
+            and self.silence_ms >= self.cfg.silence_skip_flush_ms
+            and self._telemetry.audio_tokens > 0
+        )
+
+        if self.mode == "stream" and not skip_silent_endpoint_chunk:
             t0 = time.perf_counter()
             emb = self.encoder.push_pcm(wav)
             enc_ms = (time.perf_counter() - t0) * 1000.0
@@ -300,11 +319,6 @@ class AudioStreamTracker:
                 self._telemetry.encode_ms += enc_ms
                 self._telemetry.prefill_ms += pf_ms
                 emitted_chunk_pcm = self._pop_chunk_pcm()
-
-        reached_endpoint = (
-            self.silence_ms >= self.cfg.endpoint_silence_ms
-            or (self._telemetry.utterance_ms / 1000.0) >= self.cfg.max_utterance_s
-        )
 
         if not reached_endpoint:
             kind = "chunk_prefilled" if new_tok > 0 else "idle"
@@ -324,4 +338,5 @@ class AudioStreamTracker:
             enc_ms=enc_ms,
             pf_ms=pf_ms,
             emitted_chunk_pcm=emitted_chunk_pcm,
+            t_endpoint=t_frame,
         )
