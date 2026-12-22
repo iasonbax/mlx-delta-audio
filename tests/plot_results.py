@@ -3,7 +3,6 @@
 Clean editorial white-paper aesthetic supporting:
   1. Single-utterance A/B race (`plot_visual_ab`: 2-panel TTFT + Total Reaction)
   2. Multi-duration scaling sweep (`plot_duration_scaling` / `plot_e2b_vs_e4b_scaling`)
-  3. Verbose JSON vs. Compact DSL latency optimization chart (`plot_dsl_vs_json`)
 
 Usage:
     env/bin/python tests/plot_results.py tests/results/visual_ab_latest.json
@@ -180,7 +179,7 @@ def plot_duration_scaling(data: dict[str, Any], out_path: Path) -> None:
 
 
 def plot_e2b_vs_e4b_scaling(report: dict[str, Any], out_path: Path) -> None:
-    """Side-by-side scaling chart comparing Gemma 4 E2B & E4B (Stream O(1) vs Batch linear)."""
+    """Side-by-side scaling chart comparing Gemma 4 E2B & E4B (flat stream vs growing batch TTFT)."""
     _style()
     models = list(report["models"].items())
     fig, axes = plt.subplots(1, len(models), figsize=(10.8, 4.3), dpi=300, sharey=True)
@@ -217,17 +216,17 @@ def plot_e2b_vs_e4b_scaling(report: dict[str, Any], out_path: Path) -> None:
         short_name = model_id.split("/")[-1]
         ax.set_title(short_name, fontsize=10.5, fontweight="bold", pad=10)
         ax.set_xticks(x, durs, fontsize=9)
-        ax.set_xlabel("Utterance Duration (25 Hz Audio Tokens)", fontsize=8.8)
+        ax.set_xlabel("Speech length (real recordings, 25 audio tokens per second)", fontsize=8.8)
         ax.set_ylim(0, global_max * 1.24)
         ax.grid(axis="y", linestyle="-", linewidth=0.7)
         ax.set_axisbelow(True)
         ax.spines["top"].set_visible(False)
         ax.spines["right"].set_visible(False)
 
-    axes[0].set_ylabel("Post-Speech TTFT (ms, lower is better)", fontsize=9.5)
+    axes[0].set_ylabel("TTFT after end-of-speech detection (ms)", fontsize=9.5)
     axes[0].legend(loc="upper left", frameon=True, facecolor="#ffffff", edgecolor="#e5e7eb", fontsize=8.2)
     fig.suptitle(
-        "mlx-delta-audio: Constant O(1) Post-Speech TTFT Across Utterance Lengths (Apple Silicon MLX)",
+        "mlx-delta-audio: Stream TTFT Stays Flat While Batch Grows With Speech Length (Apple M4 Pro, MLX)",
         fontsize=11.5,
         fontweight="bold",
         y=0.98,
@@ -238,221 +237,6 @@ def plot_e2b_vs_e4b_scaling(report: dict[str, Any], out_path: Path) -> None:
     plt.close(fig)
 
 
-def plot_dsl_vs_json(
-    json_totals_ms: list[float],
-    dsl_stream_ms: list[float],
-    dsl_batch_ms: list[float],
-    labels: list[str],
-    out_path: Path,
-    *,
-    model_label: str = "gemma-4-e2b-it-4bit",
-) -> None:
-    """Before/After chart comparing Verbose JSON vs Compact Line-DSL on real German voice clips."""
-    _style()
-    x = np.arange(len(labels))
-    w = 0.25
-    fig, ax = plt.subplots(figsize=(9.2, 4.3), dpi=300)
-
-    ax.bar(x - w, json_totals_ms, width=w, color="#e5e7eb", edgecolor="#9ca3af", label="Old: Verbose JSON (Stream)")
-    ax.bar(x, dsl_batch_ms, width=w, color="#9ca3af", label="New: Compact DSL (Classic Batch)")
-    ax.bar(x + w, dsl_stream_ms, width=w, color="#111827", label="New: Compact DSL (Delta Stream)")
-
-    top = max(max(json_totals_ms), max(dsl_batch_ms), max(dsl_stream_ms))
-    for i, (jm, bm, sm) in enumerate(zip(json_totals_ms, dsl_batch_ms, dsl_stream_ms)):
-        ax.text(i - w, jm + top * 0.02, f"{jm:.0f} ms", ha="center", fontsize=8.2, color="#6b7280")
-        ax.text(i, bm + top * 0.02, f"{bm:.0f} ms", ha="center", fontsize=8.2, color="#4b5563")
-        ax.text(
-            i + w,
-            sm + top * 0.02,
-            f"{sm:.0f} ms\n({jm / max(sm, 1):.1f}×)",
-            ha="center",
-            fontsize=8.2,
-            fontweight="bold",
-            color="#111827",
-        )
-
-    ax.set_xticks(x, labels, fontsize=9)
-    ax.set_ylabel("Total Post-Speech Reaction Time (ms, lower is better)", fontsize=9.2)
-    ax.set_ylim(0, top * 1.26)
-    ax.grid(axis="y", linestyle="-", linewidth=0.7)
-    ax.set_axisbelow(True)
-    ax.spines["top"].set_visible(False)
-    ax.spines["right"].set_visible(False)
-    ax.set_title(
-        f"End-to-End Visual Latency Optimization ({model_label}): Verbose JSON vs. Compact Line-DSL",
-        fontsize=10.8,
-        fontweight="bold",
-        pad=28,
-    )
-    ax.legend(
-        loc="upper center",
-        bbox_to_anchor=(0.5, 1.12),
-        ncol=3,
-        frameon=False,
-        fontsize=8.4,
-    )
-
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    fig.tight_layout()
-    fig.savefig(out_path, dpi=300)
-    plt.close(fig)
-
-
-def plot_audio_tokens_forecast(report: dict[str, Any], out_path: Path) -> None:
-    """Vision-repo-style 2-panel scientific chart: measured O(1) vs super-linear Batch + 60s forecast."""
-    plt.rcParams.update({
-        "figure.facecolor": "white",
-        "axes.facecolor": "white",
-        "axes.edgecolor": "#333333",
-        "axes.linewidth": 0.9,
-        "axes.spines.top": False,
-        "axes.spines.right": False,
-        "axes.grid": True,
-        "axes.axisbelow": True,
-        "grid.color": "#E2E5EA",
-        "grid.linestyle": "--",
-        "grid.linewidth": 0.7,
-        "font.family": "sans-serif",
-        "font.sans-serif": ["Helvetica Neue", "Helvetica", "Arial", "DejaVu Sans"],
-        "font.size": 10.0,
-        "axes.titlesize": 11.5,
-        "axes.titleweight": "bold",
-        "axes.labelsize": 10.0,
-        "xtick.labelsize": 9.2,
-        "ytick.labelsize": 9.2,
-        "legend.frameon": False,
-        "legend.fontsize": 8.8,
-        "savefig.dpi": 300,
-    })
-
-    C_BLUE = "#4C72B0"
-    C_GREEN = "#55A868"
-    C_RED = "#C44E52"
-    C_ORANGE = "#DD8452"
-    C_DARK = "#222222"
-
-    e2b = report["models"]["mlx-community/gemma-4-e2b-it-4bit"]["scaling"]
-    e4b = report["models"]["mlx-community/gemma-4-e4b-it-4bit"]["scaling"]
-
-    durs = np.array([r["duration_s"] for r in e4b], dtype=float)
-    toks = durs * 25.0  # 25 Hz native audio tokens
-    e4b_batch = np.array([r["batch_ttft_ms"] for r in e4b], dtype=float)
-    e4b_stream = np.array([r["stream_ttft_ms"] for r in e4b], dtype=float)
-    e2b_batch = np.array([r["batch_ttft_ms"] for r in e2b], dtype=float)
-    e2b_stream = np.array([r["stream_ttft_ms"] for r in e2b], dtype=float)
-
-    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(12.0, 5.1), gridspec_kw={"wspace": 0.25})
-    fig.subplots_adjust(left=0.07, right=0.98, top=0.77, bottom=0.14)
-    fig.suptitle(
-        "Audio Tokens per Utterance vs. Post-Speech TTFT (Measured & Forecast)",
-        fontsize=13.5, fontweight="bold", x=0.03, ha="left", y=0.96,
-    )
-    fig.text(
-        0.03, 0.892,
-        "Gemma 4 E2B & E4B (4-bit, 25 Hz causal audio tokens) · Apple M4 Pro (48 GB) · Measured 1.5–20 s, Forecast to 60 s",
-        fontsize=9.3, color="#555555",
-    )
-
-    # Panel (a): Measured E4B Batch vs Delta Stream (1.5s to 20s)
-    x = np.arange(len(durs))
-    w = 0.36
-    b1 = ax1.bar(x - w / 2, e4b_batch, width=w, color=C_RED, edgecolor="#333333", linewidth=0.5, label="Classic Batch (E4B)")
-    b2 = ax1.bar(x + w / 2, e4b_stream, width=w, color=C_GREEN, edgecolor="#333333", linewidth=0.5, label="Delta Stream (E4B)")
-    for rect, val in zip(b1, e4b_batch):
-        ax1.text(rect.get_x() + rect.get_width() / 2, val + 16, f"{val:.0f}", ha="center", va="bottom", fontsize=8.5, color="#444444")
-    for rect, val, bm in zip(b2, e4b_stream, e4b_batch):
-        ax1.text(
-            rect.get_x() + rect.get_width() / 2,
-            val + 16,
-            f"{val:.0f}ms\n({bm / val:.0f}×)",
-            ha="center",
-            va="bottom",
-            fontsize=8.0,
-            fontweight="bold",
-            color=C_DARK,
-        )
-    ax1.set_xticks(x)
-    ax1.set_xticklabels([f"{d:.1f}s\n({int(round(d*25))} tok)" for d in durs], fontsize=8.6)
-    ax1.set_ylabel("Post-Speech TTFT (ms)")
-    ax1.set_ylim(0, 840)
-    ax1.set_title("(a) Measured Post-Speech TTFT (Gemma 4 E4B)", loc="left", pad=8, fontsize=11)
-    ax1.grid(axis="y")
-    ax1.grid(axis="x", visible=False)
-    ax1.legend(loc="upper left")
-
-    # Panel (b): Quadratic O(N^2) Fit & Forecast up to 60s (1,500 audio tokens)
-    fit_e4b = np.polyfit(toks, e4b_batch, 2)
-    fit_e2b = np.polyfit(toks, e2b_batch, 2)
-    xs_meas = np.linspace(toks[0], 500, 120)
-    xs_proj = np.linspace(500, 1500, 200)
-
-    e4b_const = float(np.median(e4b_stream))
-    e2b_const = float(np.median(e2b_stream))
-    y30_e4b = float(np.polyval(fit_e4b, 750.0))
-    y60_e4b = float(np.polyval(fit_e4b, 1500.0))
-    y60_e2b = float(np.polyval(fit_e2b, 1500.0))
-
-    # Shaded forecast zone
-    y_top = max(2350.0, y60_e4b * 1.32)
-    ax2.axvspan(500, 1560, color="#F3F5F8", alpha=0.85, zorder=0)
-    ax2.axvline(500, color="#959BA6", linestyle=":", linewidth=1.0, zorder=1)
-    ax2.text(1510, y_top * 0.92, "Forecast (>20 s / >500 tok)", ha="right", fontsize=8.5, color="#555555", fontweight="bold")
-
-    # E4B Batch: measured + dashed O(N^2) forecast
-    ax2.plot(xs_meas, np.polyval(fit_e4b, xs_meas), color=C_RED, linewidth=2.0, label=r"Batch E4B — measured + $O(N^2)$ fit", zorder=2)
-    ax2.plot(xs_proj, np.polyval(fit_e4b, xs_proj), color=C_RED, linestyle="--", linewidth=1.8, zorder=2)
-    ax2.scatter(toks, e4b_batch, s=52, c=C_RED, edgecolors=C_DARK, linewidth=0.7, zorder=4)
-
-    # E2B Batch: measured + dashed O(N^2) forecast
-    ax2.plot(xs_meas, np.polyval(fit_e2b, xs_meas), color=C_BLUE, linewidth=1.8, label=r"Batch E2B — measured + $O(N^2)$ fit", zorder=2)
-    ax2.plot(xs_proj, np.polyval(fit_e2b, xs_proj), color=C_BLUE, linestyle="--", linewidth=1.6, zorder=2)
-    ax2.scatter(toks, e2b_batch, s=46, c=C_BLUE, edgecolors=C_DARK, linewidth=0.7, zorder=4)
-
-    # Delta Stream O(1) flat lines
-    xs_all = np.array([38.0, 1500.0])
-    ax2.plot(xs_all, [e4b_const, e4b_const], color=C_GREEN, linewidth=2.2, label=f"Delta Stream E4B — O(1) (~{e4b_const:.0f} ms)", zorder=3)
-    ax2.plot(xs_all, [e2b_const, e2b_const], color=C_ORANGE, linewidth=1.8, linestyle="-.", label=f"Delta Stream E2B — O(1) (~{e2b_const:.0f} ms)", zorder=3)
-    ax2.scatter(toks, e4b_stream, s=38, c=C_GREEN, edgecolors=C_DARK, linewidth=0.6, zorder=4)
-
-    # Forecast milestone markers at 30s (750 tok) and 60s (1500 tok)
-    ax2.scatter([750, 1500], [y30_e4b, y60_e4b], s=58, facecolors="white", edgecolors=C_RED, linewidth=1.8, zorder=5)
-    ax2.scatter([1500], [y60_e2b], s=52, facecolors="white", edgecolors=C_BLUE, linewidth=1.6, zorder=5)
-
-    ax2.annotate(
-        f"30 s / 750 tok\n~{y30_e4b:.0f} ms ({y30_e4b / e4b_const:.0f}×)",
-        xy=(750, y30_e4b), xytext=(690, y30_e4b + 430),
-        ha="center", fontsize=8.3, color=C_DARK,
-        arrowprops=dict(arrowstyle="-", color="#666666", lw=0.75, shrinkA=2, shrinkB=4),
-    )
-    ax2.annotate(
-        f"E4B 60 s / 1500 tok\n~{y60_e4b:.0f} ms ({y60_e4b / e4b_const:.0f}×)",
-        xy=(1500, y60_e4b), xytext=(1160, y60_e4b + 140),
-        ha="center", fontsize=8.4, fontweight="bold", color=C_RED,
-        arrowprops=dict(arrowstyle="-", color=C_RED, lw=0.8, shrinkA=2, shrinkB=5),
-    )
-    ax2.annotate(
-        f"E2B 60 s: ~{y60_e2b:.0f} ms ({y60_e2b / e2b_const:.0f}×)",
-        xy=(1500, y60_e2b), xytext=(1260, 740),
-        ha="center", fontsize=8.2, color=C_BLUE,
-        arrowprops=dict(arrowstyle="-", color=C_BLUE, lw=0.75, shrinkA=2, shrinkB=5),
-    )
-    ax2.annotate(
-        f"Constant O(1): {e4b_const:.0f} ms",
-        xy=(1120, e4b_const), xytext=(1120, 290),
-        ha="center", fontsize=8.4, fontweight="bold", color=C_GREEN,
-        arrowprops=dict(arrowstyle="->", color=C_GREEN, lw=0.9, shrinkA=2, shrinkB=4),
-    )
-
-    ax2.set_xlabel("Audio Tokens per Utterance (N = duration × 25 Hz)")
-    ax2.set_ylabel("Post-Speech TTFT (ms)")
-    ax2.set_xlim(0, 1560)
-    ax2.set_ylim(-60, y_top)
-    ax2.set_title(r"(b) Scaling Forecast: $O(1)$ Stream vs. Super-Linear Batch", loc="left", pad=8, fontsize=10.8)
-    ax2.legend(loc="upper left", fontsize=8.2)
-
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    fig.savefig(out_path, dpi=300, bbox_inches="tight", pad_inches=0.22)
-    plt.close(fig)
 
 
 def main() -> None:

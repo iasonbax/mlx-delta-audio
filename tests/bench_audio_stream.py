@@ -1,11 +1,22 @@
-"""A/B Latency Benchmark: Incremental Gemma 4 Audio-Token Streaming vs. Classic Batch.
+"""Stream vs. batch benchmark on real speech, through the same tracker path as the A/B Studio.
 
-Measures post-utterance Time-To-First-Token (TTFT_after_end) across utterance lengths
-(1s, 3s, 6s, 10s synthetic speech-band waveforms, or a supplied WAV file).
+Each recording is fed in 80 ms frames through `AudioStreamTracker` with the A/B Studio
+settings (`rms_threshold = 0.011`, end of speech after 950 ms of silence). When the endpoint
+frame arrives, the stream turn is decoded first and the batch turn (encode and prefill the
+whole recording) second, as in `demo/ab_live.py`. Frames are fed back to back without
+real-time pacing and without mid-sentence probes; post-speech times are unaffected because
+both clocks start at the endpoint frame.
+
+Output schema `{"models": {model_id: {"clips": [...], "scaling": [...]}}}` (read by
+`tests/plot_results.py`); running the script again for another model adds that model.
+- clips: the demo recordings in `tests/data/`, replayed in recording order. Demo 3 continues
+  on the whiteboard left by Demo 2, as in the live session.
+- scaling: speech cut from the same recordings to fixed lengths, each followed by silence,
+  on an empty whiteboard.
 
 Usage:
-    python tests/bench_audio_stream.py --model mlx-community/gemma-4-e2b-it-4bit
-    python tests/bench_audio_stream.py --model mlx-community/gemma-4-e4b-it-4bit --file sample.wav
+    env/bin/python tests/bench_audio_stream.py --model mlx-community/gemma-4-e4b-it-4bit \
+        --out tests/results/bench_e2b_vs_e4b.json
 """
 
 from __future__ import annotations
@@ -14,126 +25,176 @@ import argparse
 import json
 import sys
 import time
+import wave
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 
 ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "agent"))
 
-from audio_tokens import SAMPLE_RATE, StreamingAudioEncoder, encode_audio_batch
-from live_agent import read_wav_16k_mono
-from model_compat import DEFAULT_MODEL
-from session import AudioSession, load_gemma4_audio
+from audio_tokens import SAMPLE_RATE, StreamingAudioEncoder, encode_audio_batch  # noqa: E402
+from model_compat import DEFAULT_MODEL  # noqa: E402
+from session import AudioSession, load_gemma4_audio  # noqa: E402
+from stream_tracker import AudioStreamTracker, TrackerConfig  # noqa: E402
+
+from demo.audio_io import trim_silence  # noqa: E402
+from demo.board import BoardState  # noqa: E402
+from demo.inference import (  # noqa: E402
+    decode_actions_streaming,
+    prepare_turn_context,
+    transcribe_audio_embeds,
+)
+from demo.prompts import VISUAL_SYSTEM_PROMPT  # noqa: E402
+
+DATA = ROOT / "tests" / "data"
+# (file, continues on the previous clip's whiteboard)
+DEMO_CLIPS = [
+    ("demo1_multistep.wav", False),
+    ("demo2_selfcorrection.wav", False),
+    ("demo3_followup.wav", True),
+]
+FRAME = int(SAMPLE_RATE * 0.08)
+TRAILING_SILENCE_S = 1.2
+AB_STUDIO = TrackerConfig(rms_threshold=0.011, endpoint_silence_ms=950)
 
 
-def make_synthetic_speech(seconds: float, seed: int = 2026) -> np.ndarray:
-    rng = np.random.default_rng(seed)
-    n = int(SAMPLE_RATE * seconds)
-    t = np.arange(n, dtype=np.float32) / SAMPLE_RATE
-    env = 0.5 + 0.5 * np.sin(2.0 * np.pi * 3.2 * t)
-    sig = env * (
-        0.15 * np.sin(2.0 * np.pi * 180.0 * t)
-        + 0.08 * np.sin(2.0 * np.pi * 540.0 * t)
-        + 0.02 * rng.standard_normal(n).astype(np.float32)
-    )
-    return sig.astype(np.float32)
+def read_wav(path: Path) -> np.ndarray:
+    with wave.open(str(path), "rb") as wf:
+        if wf.getframerate() != SAMPLE_RATE or wf.getnchannels() != 1 or wf.getsampwidth() != 2:
+            raise ValueError(f"{path} must be 16 kHz mono 16-bit PCM")
+        raw = wf.readframes(wf.getnframes())
+    return np.frombuffer(raw, dtype=np.int16).astype(np.float32) / 32767.0
 
 
-def bench_one(model, processor, wav: np.ndarray, *, max_tokens: int = 24) -> dict:
-    dur_s = wav.size / SAMPLE_RATE
-    session = AudioSession(model, processor, enable_thinking=False)
-    encoder = StreamingAudioEncoder(model, processor)
+class Bench:
+    """Holds the model and runs one stream-then-batch turn on a waveform."""
 
-    # ── 1. Classic Batch (wait until speech ends -> encode whole utterance -> prefill -> decode)
-    session.reset_to_system()
-    t0 = time.perf_counter()
-    embeds, n_tok_batch = encode_audio_batch(model, processor, wav)
-    batch_enc_ms = (time.perf_counter() - t0) * 1000.0
-    session.begin_audio_turn()
-    session.audio_chunk(embeds, flush_now=False)
-    batch_pf_ms = session.end_audio_turn()
-    _, batch_st = session.answer(max_tokens=max_tokens)
-    batch_ttft_after_end = batch_enc_ms + batch_pf_ms + batch_st.ttft_ms
+    def __init__(self, model_id: str) -> None:
+        self.model, self.processor, _ = load_gemma4_audio(model_id)
+        self.session = AudioSession(
+            self.model, self.processor, system_prompt=VISUAL_SYSTEM_PROMPT, enable_thinking=False
+        )
+        self.encoder = StreamingAudioEncoder(self.model, self.processor)
 
-    # ── 2. Incremental Stream (chunks prefill live during speech -> only tail flush at end)
-    session.reset_to_system()
-    encoder.reset()
-    session.begin_audio_turn()
-    step = int(SAMPLE_RATE * 0.08)
-    bg_enc_ms = 0.0
-    bg_pf_ms = 0.0
-    chunks = 0
-    for idx in range(0, wav.size, step):
-        t_e = time.perf_counter()
-        emb = encoder.push_pcm(wav[idx : idx + step])
-        bg_enc_ms += (time.perf_counter() - t_e) * 1000.0
-        if emb is not None:
-            bg_pf_ms += session.audio_chunk(emb, flush_now=True)
-            chunks += 1
+    def _stream_until_endpoint(self, wav: np.ndarray, board_stream: BoardState, board_batch: BoardState):
+        def on_speech_start() -> None:
+            snap = board_stream.clone()
+            board_batch.shapes, board_batch.connectors, board_batch.cards = snap.shapes, snap.connectors, snap.cards
+            board_batch.recent_turns, board_batch.bg, board_batch.next_id = snap.recent_turns, snap.bg, snap.next_id
+            prepare_turn_context(self.session, board_stream)
 
-    # Measure ONLY what happens AFTER the speaker finishes:
-    t_end = time.perf_counter()
-    tail = encoder.flush()
-    if tail is not None:
-        session.audio_chunk(tail, flush_now=False)
-    session.end_audio_turn()
-    tail_flush_ms = (time.perf_counter() - t_end) * 1000.0
-    _, stream_st = session.answer(max_tokens=max_tokens)
-    stream_ttft_after_end = tail_flush_ms + stream_st.ttft_ms
+        tracker = AudioStreamTracker(
+            self.encoder, self.session, mode="stream", config=AB_STUDIO, on_speech_start=on_speech_start
+        )
+        padded = np.concatenate([wav, np.zeros(int(SAMPLE_RATE * TRAILING_SILENCE_S), dtype=np.float32)])
+        for start in range(0, padded.size, FRAME):
+            ev = tracker.feed(padded[start : start + FRAME])
+            if ev.kind == "utterance_end":
+                return ev
+        raise RuntimeError("No end of speech detected; the recording needs trailing silence.")
 
-    speedup = batch_ttft_after_end / max(stream_ttft_after_end, 1e-3)
-    return {
-        "duration_s": round(dur_s, 2),
-        "audio_tokens": int(n_tok_batch),
-        "stream_chunks": chunks,
-        "batch_encode_ms": round(batch_enc_ms, 1),
-        "batch_prefill_ms": round(batch_pf_ms, 1),
-        "batch_ttft_ms": round(batch_ttft_after_end, 1),
-        "stream_bg_encode_ms": round(bg_enc_ms, 1),
-        "stream_bg_prefill_ms": round(bg_pf_ms, 1),
-        "stream_tail_flush_ms": round(tail_flush_ms, 1),
-        "stream_ttft_ms": round(stream_ttft_after_end, 1),
-        "ttft_speedup": round(speedup, 2),
-    }
+    def turn(self, wav: np.ndarray, board_stream: BoardState, board_batch: BoardState, *, max_tokens: int) -> dict[str, Any]:
+        ev = self._stream_until_endpoint(wav, board_stream, board_batch)
+        tel = ev.telemetry
+        t_dec = time.perf_counter()
+        dec_s = decode_actions_streaming(
+            self.session, board_stream, t_origin=t_dec, base_offset_ms=tel.endpoint_flush_ms, max_tokens=max_tokens
+        )
+        board_stream.apply_actions(dec_s.actions)
+
+        full = ev.batch_waveform
+        prepare_turn_context(self.session, board_batch)
+        t_end_b = time.perf_counter()
+        embeds_b, n_tok_b = encode_audio_batch(self.model, self.processor, full)
+        enc_ms = (time.perf_counter() - t_end_b) * 1000.0
+        t_pf = time.perf_counter()
+        self.session.begin_audio_turn()
+        self.session.audio_chunk(embeds_b, flush_now=False)
+        self.session.end_audio_turn()
+        pf_ms = (time.perf_counter() - t_pf) * 1000.0
+        dec_b = decode_actions_streaming(self.session, board_batch, t_origin=t_end_b, max_tokens=max_tokens)
+        board_batch.apply_actions(dec_b.actions)
+
+        return {
+            "recording_s": round(full.size / SAMPLE_RATE, 2),
+            "stream_tokens": tel.audio_tokens,
+            "batch_tokens": int(n_tok_b),
+            "stream_endpoint_ms": round(tel.endpoint_flush_ms, 1),
+            "stream_ttft_ms": round(dec_s.ttft_ms, 1),
+            "batch_ttft_ms": round(dec_b.ttft_ms, 1),
+            "batch_encode_ms": round(enc_ms, 1),
+            "batch_prefill_ms": round(pf_ms, 1),
+            "stream_total_ms": round(dec_s.total_ms, 1),
+            "batch_total_ms": round(dec_b.total_ms, 1),
+            "ttft_speedup": round(dec_b.ttft_ms / max(dec_s.ttft_ms, 1e-3), 2),
+            "total_speedup": round(dec_b.total_ms / max(dec_s.total_ms, 1e-3), 2),
+            "stream_out": dec_s.raw,
+            "batch_out": dec_b.raw,
+            "identical": dec_s.raw == dec_b.raw,
+            "_embeds_b": embeds_b,
+        }
+
+
+def run_clips(bench: Bench) -> list[dict[str, Any]]:
+    rows = []
+    board_stream, board_batch = BoardState(), BoardState()
+    for name, continues in DEMO_CLIPS:
+        if not continues:
+            board_stream, board_batch = BoardState(), BoardState()
+        wav = read_wav(DATA / name)
+        row = bench.turn(wav, board_stream, board_batch, max_tokens=96)
+        transcript, _ = transcribe_audio_embeds(bench.session, row.pop("_embeds_b"))
+        if transcript:
+            board_stream.record_turn_note(transcript)
+            board_batch.record_turn_note(transcript)
+        rows.append({"clip": name, "transcript": transcript, **row})
+        print(f"  {name:26s} stream {row['stream_ttft_ms']:6.1f} ms | batch {row['batch_ttft_ms']:6.1f} ms | identical {row['identical']}")
+    return rows
+
+
+def speech_pool() -> np.ndarray:
+    return np.concatenate([trim_silence(read_wav(DATA / name)) for name, _ in DEMO_CLIPS])
+
+
+def run_scaling(bench: Bench, durations: list[float]) -> list[dict[str, Any]]:
+    pool = speech_pool()
+    reps = int(np.ceil(max(durations) * SAMPLE_RATE / pool.size))
+    pool = np.tile(pool, reps)
+    rows = []
+    for dur in durations:
+        row = bench.turn(pool[: int(dur * SAMPLE_RATE)], BoardState(), BoardState(), max_tokens=8)
+        row.pop("_embeds_b")
+        rows.append({"duration_s": dur, "audio_tokens": row["batch_tokens"], **row})
+        print(f"  {dur:5.1f} s speech  stream {row['stream_ttft_ms']:6.1f} ms | batch {row['batch_ttft_ms']:6.1f} ms")
+    return rows
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="A/B benchmark: Gemma 4 Audio Stream vs Batch")
+    parser = argparse.ArgumentParser(description="Stream vs. batch on real speech (A/B Studio path)")
     parser.add_argument("--model", default=DEFAULT_MODEL)
-    parser.add_argument("--file", default=None, help="Optional WAV file to benchmark instead of synthetic lengths")
-    parser.add_argument("--durations", default="1.5,3.0,6.0,10.0", help="Comma-separated durations in seconds")
-    parser.add_argument("--out", default=None, help="Optional JSON output path")
+    parser.add_argument("--durations", default="1.5,3,6,10,20", help="Speech lengths in seconds")
+    parser.add_argument("--out", required=True, help="JSON file; an existing file keeps its other models")
     args = parser.parse_args()
+    durations = [float(x) for x in args.durations.split(",") if x.strip()]
 
     print(f"Loading {args.model} …")
-    model, processor, _ = load_gemma4_audio(args.model)
+    bench = Bench(args.model)
+    bench.turn(speech_pool()[: int(1.5 * SAMPLE_RATE)], BoardState(), BoardState(), max_tokens=4)  # warm-up
 
-    # Warmup pass so Metal kernels & shaders are compiled
-    _ = bench_one(model, processor, make_synthetic_speech(1.0), max_tokens=4)
+    print("Demo recordings:")
+    clips = run_clips(bench)
+    print("Scaling:")
+    scaling = run_scaling(bench, durations)
 
-    rows = []
-    if args.file:
-        wav = read_wav_16k_mono(args.file)
-        rows.append(bench_one(model, processor, wav))
-    else:
-        for s in (float(x) for x in args.durations.split(",") if x.strip()):
-            rows.append(bench_one(model, processor, make_synthetic_speech(s)))
-
-    print("\n| Utterance | Audio Tok | Batch TTFT (after end) | Stream TTFT (after end) | Tail Flush | Speedup |")
-    print("|---:|---:|---:|---:|---:|---:|")
-    for r in rows:
-        print(
-            f"| {r['duration_s']:5.1f} s | {r['audio_tokens']:9d} | "
-            f"{r['batch_ttft_ms']:20.1f} ms | {r['stream_ttft_ms']:21.1f} ms | "
-            f"{r['stream_tail_flush_ms']:8.1f} ms | **{r['ttft_speedup']:.1f}×** |"
-        )
-
-    if args.out:
-        out_path = Path(args.out)
-        out_path.parent.mkdir(parents=True, exist_ok=True)
-        out_path.write_text(json.dumps({"model": args.model, "results": rows}, indent=2))
-        print(f"\nSaved results to {out_path}")
+    out = Path(args.out)
+    report = json.loads(out.read_text()) if out.exists() else {"models": {}}
+    report["models"][args.model] = {"clips": clips, "scaling": scaling}
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text(json.dumps(report, indent=2, ensure_ascii=False))
+    print(f"Wrote {out}")
 
 
 if __name__ == "__main__":
